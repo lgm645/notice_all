@@ -1,10 +1,13 @@
 import "dotenv/config";
 import { appendFile } from "node:fs/promises";
+import { setTimeout } from "node:timers/promises";
 import { runScrape, type RunResult } from "../sources/run";
 import { endDb, setMetaTime } from "../lib/db";
+import type { SourceConfig } from "../lib/types";
 import { SOURCES } from "../sources/config";
 import { collectInSeoul } from "./remote";
 import { retryScrapeBusy } from "./retry-busy";
+import { retryTransientSources, shouldRetrySource } from "./retry-sources";
 import { log } from "../lib/logger";
 
 // 사용법:
@@ -66,8 +69,8 @@ async function main() {
   const targets=SOURCES.filter(s=>s.enabled && (!args.source || s.id===args.source));
   if (!targets.length) throw new Error('수집 대상이 없습니다');
   const remoteOrigin=args.dry ? undefined : process.env.SCRAPER_REMOTE_ORIGIN;
-  const remote=targets.filter(s=>remoteOrigin && ['www.knu.ac.kr','home.knu.ac.kr'].includes(new URL(s.listUrl).hostname));
-  const local=targets.filter(s=>!remote.some(r=>r.id===s.id));
+  const inSeoul = (source: SourceConfig) => Boolean(remoteOrigin &&
+    ["www.knu.ac.kr", "home.knu.ac.kr"].includes(new URL(source.listUrl).hostname));
   const report=(r:RunResult)=>{
     if (r.error || r.pending) {
       const message=r.error ?? '페이지 한도 도달 — 과거 글 보충 미완료';
@@ -79,26 +82,61 @@ async function main() {
     }
     if (r.rejectedFutureDates) log.warn(`[${r.source}] 미래 게시일 ${r.rejectedFutureDates}건 차단`);
   };
-  let results:RunResult[]=[];
-  let repairedDates=0;
-  if (local.length) {
-    const localResult = await retryScrapeBusy(() => runScrape({
-      sourceIds: local.map(s => s.id),
-      dry: args.dry,
-      since: args.since,
-      maxPages: args.maxPages,
-    }, report));
-    results=localResult.results;
-    repairedDates=localResult.repairedDates;
+  let repairedDates = 0;
+  // Give a second pass enough room under the 15-minute Actions job limit.
+  const retryCutoff = started + 8 * 60_000;
+  async function collect(
+    selected: SourceConfig[],
+    { onResult, retrying = false }: { onResult?: (result: RunResult) => void; retrying?: boolean },
+  ): Promise<RunResult[]> {
+    const results: RunResult[] = [];
+    const local = selected.filter(source => !inSeoul(source));
+    if (local.length) {
+      try {
+        const localResult = await retryScrapeBusy(() => runScrape({
+          sourceIds: local.map(source => source.id),
+          dry: args.dry,
+          since: args.since,
+          maxPages: args.maxPages,
+          budgetMs: retrying ? 60_000 : undefined,
+        }, onResult), retrying ? { waitMs: 15_000 } : undefined);
+        results.push(...localResult.results);
+        repairedDates += localResult.repairedDates;
+      } catch (error) {
+        if (!retrying) throw error;
+        for (const source of local) results.push({
+          source: source.id, pending: true, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    for (const source of selected.filter(inSeoul)) {
+      if (retrying && Date.now() >= retryCutoff) break;
+      let result: RunResult;
+      log.info(`[${source.id}] 서울 서버에서 수집`);
+      try { result = await collectInSeoul(remoteOrigin!, source.id, args.since, args.maxPages); }
+      catch (error) { result = { source: source.id, error: error instanceof Error ? error.message : String(error), pending: true }; }
+      results.push(result);
+      onResult?.(result);
+    }
+    return results;
   }
-  for (const source of remote) {
-    let result:RunResult;
-    log.info(`[${source.id}] 서울 서버에서 수집`);
-    try { result=await collectInSeoul(remoteOrigin!,source.id,args.since,args.maxPages); }
-    catch(error) { result={source:source.id,error:error instanceof Error ? error.message : String(error),pending:true}; }
-    results.push(result);
-    report(result);
-  }
+  const first = await collect(targets, { onResult: result => {
+    if (!args.dry && shouldRetrySource(result)) {
+      log.warn(`[${result.source}] 첫 시도 실패 — ${result.error}. 나머지 게시판 수집 후 다시 확인합니다.`);
+    } else report(result);
+  } });
+  const results = args.dry ? first : await retryTransientSources(first, async ids => {
+    if (Date.now() + 10_000 >= retryCutoff) {
+      log.warn("작업 시간 한도에 가까워 이번 실행의 추가 재시도를 건너뜁니다.");
+      return [];
+    }
+    log.info(`일시 오류 게시판만 한 차례 재시도합니다 — ${ids.join(", ")}`);
+    await setTimeout(10_000);
+    return collect(targets.filter(source => ids.includes(source.id)), { retrying: true });
+  });
+  if (!args.dry) results.forEach((result, index) => {
+    if (shouldRetrySource(first[index])) report(result);
+  });
   const totalNew=results.reduce((sum,r)=>sum+(r.inserted??0),0);
   const rejectedFutureDates=results.reduce((sum,r)=>sum+(r.rejectedFutureDates??0),0);
   const ok=results.filter(r=>!r.error && !r.pending).length;

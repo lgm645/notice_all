@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchHtml } from "../src/lib/http";
+import { fetchHtml, FetchNetworkError } from "../src/lib/http";
 
 async function withMockFetch(
   mock: typeof fetch,
@@ -87,4 +87,24 @@ test("fetchHtml은 일시적 장애만 재시도하고 영구 HTTP 오류는 즉
     },
   );
   assert.equal(calls, 1, "긴 Retry-After를 무시하고 조기 재요청하지 않는다");
+});
+
+test("fetchHtml은 연결 오류 코드를 전달하고 영구 TLS 오류는 반복하지 않는다", async () => {
+  for (const [code, transient, expectedCalls] of [
+    ["UND_ERR_CONNECT_TIMEOUT", true, 3],
+    ["ERR_TLS_CERT_ALTNAME_INVALID", false, 1],
+  ] as const) {
+    let calls = 0;
+    await withMockFetch(async () => {
+      calls++;
+      throw new TypeError("fetch failed", { cause: { code } });
+    }, async () => {
+      await assert.rejects(
+        fetchHtml("https://example.com", { retries: 2, retryBaseMs: 0 }),
+        (error: unknown) => error instanceof FetchNetworkError &&
+          error.transient === transient && error.message.includes(code),
+      );
+    });
+    assert.equal(calls, expectedCalls);
+  }
 });

@@ -18,6 +18,11 @@ function detectCharset(contentType: string | null, buf: Buffer): string {
 }
 
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+const TRANSIENT_NETWORK_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET", "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EPIPE",
+  "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH",
+]);
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function requestHost(url: string): string {
@@ -37,6 +42,23 @@ class HttpStatusError extends Error {
     super(message);
     this.name = "HttpStatusError";
   }
+}
+
+export class FetchNetworkError extends Error {
+  constructor(cause: Error, readonly transient: boolean, code?: string) {
+    super(code ? `${cause.message} (${code})` : cause.message, { cause });
+    this.name = "FetchNetworkError";
+  }
+}
+
+function identifyFetchNetworkError(error: unknown): FetchNetworkError | undefined {
+  if (!(error instanceof Error)) return;
+  if (error.name === "TimeoutError") return new FetchNetworkError(error, true);
+  if (!(error instanceof TypeError) || !["fetch failed", "terminated"].includes(error.message)) return;
+  const cause = error.cause as { code?: unknown } | undefined;
+  const code = typeof cause?.code === "string" && /^[A-Z0-9_]+$/.test(cause.code)
+    ? cause.code : undefined;
+  return new FetchNetworkError(error, !code || TRANSIENT_NETWORK_CODES.has(code), code);
 }
 
 function parseRetryAfter(value: string | null): number | null {
@@ -82,8 +104,10 @@ export async function fetchHtml(
       const buf = Buffer.from(await res.arrayBuffer());
       const charset = detectCharset(res.headers.get("content-type"), buf);
       return iconv.decode(buf, charset);
-    } catch (error) {
-      const retryable = !(error instanceof HttpStatusError) || error.retryable;
+    } catch (caught) {
+      const error = identifyFetchNetworkError(caught) ?? caught;
+      const retryable = error instanceof FetchNetworkError ? error.transient
+        : !(error instanceof HttpStatusError) || error.retryable;
       if (!retryable || attempt >= retries) throw error;
 
       const retryAfterMs = error instanceof HttpStatusError ? error.retryAfterMs : null;

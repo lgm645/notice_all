@@ -1,11 +1,13 @@
 import { getAdapter } from './registry';
 import { SOURCES } from './config';
 import { claimScrapeLease, getMetaTime, releaseScrapeLease, repairFuturePublishedDates, setMetaTime, touchLastRefresh, upsertNotices } from '../lib/db';
-import { fetchHtml } from '../lib/http';
+import { fetchHtml, FetchNetworkError } from '../lib/http';
 import type { FetchContext, NoticeItem, SourceConfig } from '../lib/types';
 import { coverageFloor, pageCoversFloor } from './coverage';
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+export const EMPTY_FIRST_PAGE_ERROR = '0건 반환 — 게시판 주소/HTML 구조 확인 필요';
+
 export interface RunResult {
   source: string;
   total?: number;
@@ -13,6 +15,7 @@ export interface RunResult {
   updated?: number;
   pages?: number;
   pending?: boolean;
+  retryable?: boolean;
   rejectedFutureDates?: number;
   error?: string;
   samples?: NoticeItem[];
@@ -86,7 +89,7 @@ export async function runScrape(opts: RunOpts = {}, onResult?: (r: RunResult) =>
         const parsed = await getAdapter(s.platform).fetchList({ ...s, options:{ ...s.options, pages:1, startPage:page } }, ctx);
         r.pages = page;
         if (!parsed.length) {
-          if (page === 1) throw new Error('0건 반환 — 게시판 주소/HTML 구조 확인 필요');
+          if (page === 1) throw new Error(EMPTY_FIRST_PAGE_ERROR);
           complete = true;
           break;
         }
@@ -115,6 +118,7 @@ export async function runScrape(opts: RunOpts = {}, onResult?: (r: RunResult) =>
       if (complete && !opts.dry) await setMetaTime(`source_success:${s.id}`, started);
     } catch (e) {
       r.error = e instanceof Error ? e.message : String(e);
+      if (e instanceof FetchNetworkError) r.retryable = e.transient;
       r.pending = true;
     }
     onResult?.(r);
