@@ -5,7 +5,8 @@ import { runScrape, type RunResult } from "../sources/run";
 import { endDb, setMetaTime } from "../lib/db";
 import type { SourceConfig } from "../lib/types";
 import { SOURCES } from "../sources/config";
-import { collectInSeoul } from "./remote";
+import { shouldCollectInSeoul } from "./collection-route";
+import { collectInSeoul, seoulCollectionFailure } from "./remote";
 import { retryScrapeBusy } from "./retry-busy";
 import { retryTransientSources, shouldRetrySource } from "./retry-sources";
 import { log } from "../lib/logger";
@@ -69,8 +70,6 @@ async function main() {
   const targets=SOURCES.filter(s=>s.enabled && (!args.source || s.id===args.source));
   if (!targets.length) throw new Error('수집 대상이 없습니다');
   const remoteOrigin=args.dry ? undefined : process.env.SCRAPER_REMOTE_ORIGIN;
-  const inSeoul = (source: SourceConfig) => Boolean(remoteOrigin &&
-    ["www.knu.ac.kr", "home.knu.ac.kr"].includes(new URL(source.listUrl).hostname));
   const report=(r:RunResult)=>{
     if (r.error || r.pending) {
       const message=r.error ?? '페이지 한도 도달 — 과거 글 보충 미완료';
@@ -90,8 +89,13 @@ async function main() {
     { onResult, retrying = false }: { onResult?: (result: RunResult) => void; retrying?: boolean },
   ): Promise<RunResult[]> {
     const results: RunResult[] = [];
+    const inSeoul = (source: SourceConfig) =>
+      shouldCollectInSeoul(source.listUrl, Boolean(remoteOrigin), retrying);
     const local = selected.filter(source => !inSeoul(source));
     if (local.length) {
+      if (retrying && remoteOrigin) {
+        log.info(`GitHub 실행 서버에서 재수집 — ${local.map(source => source.id).join(", ")}`);
+      }
       try {
         const localResult = await retryScrapeBusy(() => runScrape({
           sourceIds: local.map(source => source.id),
@@ -112,9 +116,9 @@ async function main() {
     for (const source of selected.filter(inSeoul)) {
       if (retrying && Date.now() >= retryCutoff) break;
       let result: RunResult;
-      log.info(`[${source.id}] 서울 서버에서 수집`);
+      log.info(`[${source.id}] 서울 서버에서 ${retrying ? "재수집" : "수집"}`);
       try { result = await collectInSeoul(remoteOrigin!, source.id, args.since, args.maxPages); }
-      catch (error) { result = { source: source.id, error: error instanceof Error ? error.message : String(error), pending: true }; }
+      catch (error) { result = seoulCollectionFailure(source.id, error); }
       results.push(result);
       onResult?.(result);
     }

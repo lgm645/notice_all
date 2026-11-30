@@ -51,7 +51,7 @@ export class FetchNetworkError extends Error {
   }
 }
 
-function identifyFetchNetworkError(error: unknown): FetchNetworkError | undefined {
+export function identifyFetchNetworkError(error: unknown): FetchNetworkError | undefined {
   if (!(error instanceof Error)) return;
   if (error.name === "TimeoutError") return new FetchNetworkError(error, true);
   if (!(error instanceof TypeError) || !["fetch failed", "terminated"].includes(error.message)) return;

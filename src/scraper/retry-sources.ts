@@ -1,7 +1,12 @@
 import { EMPTY_FIRST_PAGE_ERROR, type RunResult } from "../sources/run";
 
+// A deployed Seoul collector can still return the original error shape.
+const LEGACY_NETWORK_ERRORS = new Set([
+  "fetch failed", "terminated", "The operation was aborted due to timeout",
+]);
+
 export function shouldRetrySource(result: RunResult): boolean {
-  return !!result.error && (result.retryable === true ||
+  return !!result.error && ((result.retryable ?? LEGACY_NETWORK_ERRORS.has(result.error)) ||
     (result.pages === 1 && result.total === 0 && result.error === EMPTY_FIRST_PAGE_ERROR));
 }
 
